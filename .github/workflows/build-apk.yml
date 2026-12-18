@@ -1,5 +1,5 @@
 
-name: Build BARAN PRIDE V1.0 Restored APK
+name: Build BARAN PRIDE V1.0 Signed Release
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  build-apk:
+  build-release:
     runs-on: ubuntu-24.04
 
     steps:
@@ -45,64 +45,114 @@ jobs:
 
           FILE="BaranPride_V1_0_UPDATED_SOURCE.zip"
 
-          echo "Checking ZIP file..."
-
           if [ ! -s "$FILE" ]; then
             echo "::error::Missing ZIP: $FILE"
             ls -lah
             exit 1
           fi
 
-          echo "Checking ZIP integrity..."
           unzip -t "$FILE" >/dev/null
-
-          echo "Extracting Android source..."
           mkdir -p extracted
           unzip -oq "$FILE" -d extracted
 
-          echo "Finding Android project..."
-
-          PROJECT=$(find extracted \
-            -type f \
-            -name settings.gradle.kts \
-            -print -quit)
+          PROJECT=$(find extracted -type f \
+            -name settings.gradle.kts -print -quit)
 
           if [ -z "$PROJECT" ]; then
-            echo "::error::Android project not found in ZIP"
+            echo "::error::Android project not found"
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$PROJECT")
 
-          echo "Project found: $PROJECT_DIR"
+          test -f "$PROJECT_DIR/app/build.gradle.kts"
+          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
 
-          test -f "$PROJECT_DIR/app/build.gradle.kts" || {
-            echo "::error::App Gradle file missing"
-            exit 1
-          }
-
-          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml" || {
-            echo "::error::Android Manifest missing"
-            exit 1
-          }
-
-          echo "Copying project..."
           mkdir -p android-build
           cp -a "$PROJECT_DIR/." android-build/
 
-          echo "Android source ready."
+      - name: Decode Android Keystore
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
 
-      - name: Build Android Test APK
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 secret is missing"
+            exit 1
+          fi
+
+          mkdir -p android-build/app
+
+          printf '%s' "$KEYSTORE_BASE64" \
+            | tr -d '\r\n ' \
+            | base64 --decode \
+            > android-build/app/release-keystore.jks
+
+          test -s android-build/app/release-keystore.jks
+
+      - name: Configure Release Signing
         shell: bash
         working-directory: android-build
         run: |
           set -euo pipefail
-          gradle :app:assembleDebug --no-daemon --stacktrace
 
-      - name: Upload APK Artifact
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          
+          path = Path("app/build.gradle.kts")
+          source = path.read_text()
+
+          pattern = r'buildTypes\s*\{\s*release\s*\{\s*isMinifyEnabled\s*=\s*false\s*\}\s*\}'
+
+          replacement = '''
+          signingConfigs {
+              create("release") {
+                  storeFile = file("release-keystore.jks")
+                  storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                  keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                  keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+              }
+          }
+
+          buildTypes {
+              getByName("release") {
+                  signingConfig = signingConfigs.getByName("release")
+                  isMinifyEnabled = false
+              }
+          }
+          '''
+
+          updated, count = re.subn(pattern, replacement, source, count=1)
+
+          if count != 1:
+              raise SystemExit("Could not safely locate existing release buildTypes block")
+
+          path.write_text(updated)
+          print("Release signing configuration added.")
+          PY
+
+      - name: Build Signed APK and AAB
+        shell: bash
+        working-directory: android-build
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          gradle :app:assembleRelease :app:bundleRelease \
+            --no-daemon --stacktrace
+
+      - name: Upload Signed APK and AAB
         uses: actions/upload-artifact@v4
         with:
-          name: BaranPride-Restored-Debug-APK
-          path: android-build/app/build/outputs/apk/debug/app-debug.apk
+          name: BaranPride-V1.0-Signed-Release
+          path: |
+            android-build/app/build/outputs/apk/release/app-release.apk
+            android-build/app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
           retention-days: 30
